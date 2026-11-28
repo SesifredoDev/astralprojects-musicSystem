@@ -1,185 +1,47 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
+import Link from "next/link";
+import {
+  api,
+  formatDuration,
+  getStoredAccessToken,
+  persistAccessToken,
+  readAudioDurationSeconds,
+  resolveFileUrl,
+  uploadFile
+} from "@/lib/admin-api";
+import { MATCH_STOPWORDS, matchTagsByKeywords } from "@/lib/tag-matching";
 
-const BACKEND_API_BASE = (process.env.NEXT_PUBLIC_BACKEND_API_BASE || "http://localhost/api")
-  .trim()
-  .replace(/\/+$/, "");
-const ACCESS_TOKEN_STORAGE_KEY = "music_admin_access_token";
-
-function resolveBackendUrl(path) {
-  return `${BACKEND_API_BASE}${path}`;
+function titleCase(words) {
+  return words.map(word => word.charAt(0).toUpperCase() + word.slice(1)).join(" ");
 }
 
-function getStoredAccessToken() {
-  if (typeof window === "undefined") {
-    return "";
-  }
-  return window.localStorage.getItem(ACCESS_TOKEN_STORAGE_KEY) || "";
-}
-
-function persistAccessToken(value) {
-  if (typeof window === "undefined") {
-    return;
-  }
-  if (!value) {
-    window.localStorage.removeItem(ACCESS_TOKEN_STORAGE_KEY);
-    return;
-  }
-  window.localStorage.setItem(ACCESS_TOKEN_STORAGE_KEY, value);
-}
-
-function resolveFileUrl(value) {
-  const raw = String(value || "").trim();
-  if (!raw) {
-    return "";
-  }
-  if (/^https?:\/\//i.test(raw)) {
-    try {
-      const parsed = new URL(raw);
-      if (parsed.pathname.startsWith("/api/files/")) {
-        return resolveBackendUrl(parsed.pathname.replace(/^\/api/, ""));
-      }
-      return raw;
-    } catch (_error) {
-      return raw;
-    }
-  }
-  const normalized = raw.startsWith("/api/files/")
-    ? raw
-    : `/api/files/${raw.replace(/^\/+/, "")}`;
-  return resolveBackendUrl(normalized.replace(/^\/api/, ""));
-}
-
-function buildErrorMessage(data, fallback) {
-  return data?.error || data?.message || fallback;
-}
-
-async function parseResponse(response, fallbackError) {
-  const contentType = response.headers.get("content-type") || "";
-  const data = contentType.includes("application/json")
-    ? await response.json()
-    : null;
-
-  if (!response.ok) {
-    throw new Error(buildErrorMessage(data, fallbackError));
-  }
-
-  return data || {};
-}
-
-async function refreshAccessToken() {
-  const response = await fetch(resolveBackendUrl("/auth/refresh"), {
-    method: "POST",
-    credentials: "include"
-  });
-  const data = await parseResponse(response, "Session refresh failed.");
-  const token = String(data?.accessToken || "");
-  if (!token) {
-    throw new Error("Session refresh failed.");
-  }
-  persistAccessToken(token);
-  return token;
-}
-
-async function api(path, init) {
-  const requiresAuth = init?.requiresAuth !== false;
-  const performRequest = async (token) => {
-    const headers = {
-      ...(init?.body instanceof FormData ? {} : { "content-type": "application/json" }),
-      ...(init?.headers || {})
-    };
-    if (token) {
-      headers.Authorization = `Bearer ${token}`;
-    }
-
-    const response = await fetch(resolveBackendUrl(path), {
-      ...init,
-      credentials: "include",
-      headers
-    });
-
-    return response;
-  };
-
-  let token = getStoredAccessToken();
-  if (requiresAuth && !token) {
-    throw new Error("Please log in to continue.");
-  }
-
-  let response = await performRequest(token);
-  if (requiresAuth && response.status === 401) {
-    token = await refreshAccessToken();
-    response = await performRequest(token);
-  }
-
-  return parseResponse(response, "Request failed.");
-}
-
-function extractStoredFileKey(uploadUrl) {
-  const raw = String(uploadUrl || "").trim();
-  if (!raw) {
-    return "";
-  }
-  if (raw.startsWith("/api/files/")) {
-    return raw.slice("/api/files/".length);
-  }
+// Pixabay music URLs look like /music/{genre}-{title-slug}-{id}/ (optionally with a locale prefix).
+// The pages themselves are behind a bot challenge, so everything is derived from the URL.
+function parsePixabayMusicUrl(input) {
+  let url;
   try {
-    const parsed = new URL(raw);
-    if (parsed.pathname.startsWith("/api/files/")) {
-      return parsed.pathname.slice("/api/files/".length);
-    }
+    url = new URL(String(input || "").trim());
   } catch (_error) {
-    return raw;
+    return null;
   }
-  return raw;
-}
-
-async function uploadFile(file, kind) {
-  const form = new FormData();
-  form.append("file", file);
-  const data = await api("/files/upload", {
-    method: "POST",
-    body: form
-  });
+  if (!/(^|\.)pixabay\.com$/i.test(url.hostname)) {
+    return null;
+  }
+  const match = url.pathname.match(/\/music\/([a-z0-9-]+?)-(\d+)\/?$/i);
+  if (!match) {
+    return null;
+  }
+  const slugWords = match[1].toLowerCase().split("-").filter(Boolean);
+  const titleWords = slugWords.length > 1 ? slugWords.slice(1) : slugWords;
   return {
-    url: extractStoredFileKey(data?.url),
-    fileName: data?.filename || file.name,
-    kind
+    id: match[2],
+    url: `https://pixabay.com/music/${match[1]}-${match[2]}/`,
+    genre: slugWords[0],
+    title: titleCase(titleWords),
+    keywords: [...new Set(slugWords.filter(word => word.length >= 3 && !MATCH_STOPWORDS.has(word)))]
   };
-}
-
-function formatDuration(secondsValue) {
-  const totalSeconds = Math.max(0, Math.round(Number(secondsValue) || 0));
-  const hours = Math.floor(totalSeconds / 3600);
-  const minutes = Math.floor((totalSeconds % 3600) / 60);
-  const seconds = totalSeconds % 60;
-  if (hours > 0) {
-    return `${hours}:${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
-  }
-  return `${minutes}:${String(seconds).padStart(2, "0")}`;
-}
-
-async function readAudioDurationSeconds(file) {
-  return new Promise((resolve, reject) => {
-    const objectUrl = URL.createObjectURL(file);
-    const audio = new Audio();
-    audio.preload = "metadata";
-    audio.onloadedmetadata = () => {
-      URL.revokeObjectURL(objectUrl);
-      const duration = Number(audio.duration);
-      if (!Number.isFinite(duration) || duration < 0) {
-        reject(new Error("Failed to read audio duration."));
-        return;
-      }
-      resolve(Math.round(duration));
-    };
-    audio.onerror = () => {
-      URL.revokeObjectURL(objectUrl);
-      reject(new Error("Failed to read audio duration."));
-    };
-    audio.src = objectUrl;
-  });
 }
 
 export default function HomePage() {
@@ -203,11 +65,9 @@ export default function HomePage() {
   const [atmosphereCoverFile, setAtmosphereCoverFile] = useState(null);
   const [songCoverFile, setSongCoverFile] = useState(null);
   const [songAudioFile, setSongAudioFile] = useState(null);
+  const [pixabayUrl, setPixabayUrl] = useState("");
+  const [pixabayNote, setPixabayNote] = useState("");
 
-  const moodOptions = useMemo(
-    () => moods.map(tag => ({ value: tag.id || tag._id, label: tag.name })),
-    [moods]
-  );
   const atmosphereOptions = useMemo(
     () => atmospheres.map(tag => ({ value: tag.id || tag._id, label: tag.name })),
     [atmospheres]
@@ -246,6 +106,21 @@ export default function HomePage() {
     });
     return totals;
   }, [songs]);
+  // Moods with the least music first (then fewest songs, then name), so the ones
+  // that need more tracks are at the top.
+  const sortedMoods = useMemo(() => {
+    const idOf = mood => String(mood.id || mood._id || "");
+    return [...moods].sort(
+      (a, b) =>
+        (moodTotalTimes.get(idOf(a)) || 0) - (moodTotalTimes.get(idOf(b)) || 0) ||
+        (moodSongCounts.get(idOf(a)) || 0) - (moodSongCounts.get(idOf(b)) || 0) ||
+        String(a.name).localeCompare(String(b.name))
+    );
+  }, [moods, moodTotalTimes, moodSongCounts]);
+  const moodOptions = useMemo(
+    () => sortedMoods.map(tag => ({ value: tag.id || tag._id, label: tag.name })),
+    [sortedMoods]
+  );
 
   async function loadAll() {
     setError("");
@@ -389,6 +264,30 @@ export default function HomePage() {
     }
   }
 
+  function importPixabayLink(value) {
+    const info = parsePixabayMusicUrl(value);
+    if (!info) {
+      setPixabayNote("Not a Pixabay music link (expected https://pixabay.com/music/...-12345/).");
+      return;
+    }
+    const moodIds = matchTagsByKeywords(moods, info.keywords);
+    const atmosphereIds = matchTagsByKeywords(atmospheres, info.keywords);
+    setSongForm(current => ({
+      ...current,
+      fileName: info.title,
+      moods: moodIds,
+      atmosphere: atmosphereIds,
+      attribution: `Music from Pixabay: ${info.url}`
+    }));
+    const nameFor = (list, ids) =>
+      list.filter(tag => ids.includes(tag.id || tag._id)).map(tag => tag.name).join(", ") || "none";
+    setPixabayNote(
+      `Keywords: ${info.keywords.join(", ")}. Moods: ${nameFor(moods, moodIds)}. ` +
+        `Atmospheres: ${nameFor(atmospheres, atmosphereIds)}. ` +
+        "Download the MP3 and cover from Pixabay, attach them below, then review and Add Song."
+    );
+  }
+
   async function deleteSong(id) {
     if (!id) return;
     setBusy(true);
@@ -442,6 +341,9 @@ export default function HomePage() {
       <section className="header">
         <h1>Music Admin</h1>
         <p>Manage songs and tag catalogs used by your custom player service.</p>
+        <p>
+          <Link href="/discover">Discover music from Jamendo →</Link>
+        </p>
       </section>
 
       {error ? <p className="error">{error}</p> : null}
@@ -552,6 +454,32 @@ export default function HomePage() {
 
       <section className="panel">
         <h2>Add Song</h2>
+        <div className="songForm">
+          <label className="fieldLabel">Import from Pixabay link</label>
+          <input
+            value={pixabayUrl}
+            onChange={event => setPixabayUrl(event.target.value)}
+            onPaste={event => {
+              const pasted = event.clipboardData.getData("text");
+              if (pasted) {
+                event.preventDefault();
+                setPixabayUrl(pasted.trim());
+                importPixabayLink(pasted);
+              }
+            }}
+            onKeyDown={event => {
+              if (event.key === "Enter") {
+                event.preventDefault();
+                importPixabayLink(pixabayUrl);
+              }
+            }}
+            placeholder="https://pixabay.com/music/..."
+          />
+          <button type="button" disabled={busy || !pixabayUrl.trim()} onClick={() => importPixabayLink(pixabayUrl)}>
+            Import Link
+          </button>
+          {pixabayNote ? <p>{pixabayNote}</p> : null}
+        </div>
         <form className="songForm" onSubmit={submitSong}>
           <label className="fieldLabel">Song Cover Image</label>
           <input
@@ -685,8 +613,9 @@ export default function HomePage() {
       <section className="grid">
         <article className="panel">
           <h2>Stored Moods</h2>
+          <p className="muted">Sorted by least total time first.</p>
           <ul className="list">
-            {moods.map(mood => (
+            {sortedMoods.map(mood => (
               <li key={mood.id || mood._id} className="songRow">
                 <img src={resolveFileUrl(mood.cover)} alt={mood.name} />
                 <div>
