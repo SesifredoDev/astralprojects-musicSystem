@@ -35,10 +35,11 @@ import { autoTag, learnFromEdit, loadLearnedWeights, resetLearnedWeights } from 
 import PlayerBar from "./PlayerBar";
 
 const OAUTH_NOTICES = {
+  not_configured: "Add your Jamendo client ID and secret first, then start login.",
   connected: "Jamendo login complete.",
   denied: "Jamendo login was cancelled.",
   state_mismatch: "Jamendo login expired or could not be verified. Please try again.",
-  failed: "Jamendo login failed. Check the server credentials and redirect URL, then try again."
+  failed: "Jamendo login failed. Check the client ID, secret and redirect URL, then try again."
 };
 const PAGE_SIZE = 30;
 const MIN_QUEUE = 5;
@@ -91,6 +92,9 @@ export default function DiscoverPage() {
   // null while checking, otherwise { configured, connected, user, error }.
   const [jamendoAuth, setJamendoAuth] = useState(null);
   const [oauthNotice, setOauthNotice] = useState("");
+  // Write-only: the saved secret is never sent back to the page.
+  const [clientSecretInput, setClientSecretInput] = useState("");
+  const [savingCredentials, setSavingCredentials] = useState(false);
   const [showCredentials, setShowCredentials] = useState(false);
   const [prefs, setPrefs] = useState(DEFAULT_PREFS);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -197,7 +201,7 @@ export default function DiscoverPage() {
     try {
       const response = await fetch("/api/jamendo/oauth/logout", { method: "POST" });
       if (!response.ok) throw new Error();
-      setJamendoAuth({ configured: true, connected: false });
+      setJamendoAuth(current => ({ ...current, connected: false, user: null }));
     } catch (_error) {
       setOauthNotice("Could not disconnect from Jamendo. Please try again.");
     }
@@ -543,17 +547,56 @@ export default function DiscoverPage() {
     else setDragX(0);
   }
 
-  function saveCredentials(event) {
-    event.preventDefault();
-    const id = clientIdInput.trim();
-    persistClientId(id);
-    setClientId(id);
+  async function sendCredentials(method, body) {
+    const response = await fetch("/api/jamendo/oauth/credentials", {
+      method,
+      headers: { "content-type": "application/json" },
+      body: body ? JSON.stringify(body) : undefined
+    });
+    if (!response.ok) {
+      const data = await response.json().catch(() => null);
+      throw new Error(data?.error || "Could not save the Jamendo credentials.");
+    }
   }
 
-  function forgetCredentials() {
+  async function saveCredentials(event) {
+    event.preventDefault();
+    const id = clientIdInput.trim();
+    const secret = clientSecretInput.trim();
+    setOauthNotice("");
+    setSavingCredentials(true);
+    try {
+      if (secret) {
+        await sendCredentials("POST", { clientId: id, clientSecret: secret });
+      } else if (id !== clientId) {
+        // A saved secret belongs to the previous client ID.
+        await sendCredentials("DELETE");
+      }
+      persistClientId(id);
+      setClientId(id);
+      setClientSecretInput("");
+      if (secret) setSettingsOpen(true);
+      await checkJamendoAuth();
+    } catch (err) {
+      setOauthNotice(err instanceof Error ? err.message : "Could not save the Jamendo credentials.");
+    } finally {
+      setSavingCredentials(false);
+    }
+  }
+
+  async function forgetCredentials() {
+    setOauthNotice("");
+    try {
+      await sendCredentials("DELETE");
+    } catch (_error) {
+      setOauthNotice("Could not remove the saved Jamendo credentials. Please try again.");
+      return;
+    }
     persistClientId("");
     setClientId("");
     setClientIdInput("");
+    setClientSecretInput("");
+    await checkJamendoAuth();
   }
 
   const pending = log.filter(entry => entry.status === "adding").length;
@@ -563,7 +606,7 @@ export default function DiscoverPage() {
     .map(([reason, count]) => `${count} ${REJECTION_LABELS[reason] || reason}`)
     .join(" · ");
 
-  const credentialsUnchanged = clientIdInput.trim() === clientId;
+  const credentialsUnchanged = clientIdInput.trim() === clientId && !clientSecretInput.trim();
 
   const credentialsForm = (
     <form className="credentialsRow" onSubmit={saveCredentials}>
@@ -576,14 +619,64 @@ export default function DiscoverPage() {
         autoComplete="off"
         spellCheck={false}
       />
+      <input
+        type={showCredentials ? "text" : "password"}
+        value={clientSecretInput}
+        onChange={event => setClientSecretInput(event.target.value)}
+        placeholder={
+          jamendoAuth?.source === "browser" ? "Client secret saved (type to replace)" : "Jamendo client secret"
+        }
+        aria-label="Jamendo client secret"
+        autoComplete="off"
+        spellCheck={false}
+      />
       <button type="button" className="chip" onClick={() => setShowCredentials(v => !v)}>
         {showCredentials ? "Hide" : "Show"}
       </button>
-      <button type="submit" disabled={!clientIdInput.trim() || credentialsUnchanged}>
+      <button type="submit" disabled={savingCredentials || !clientIdInput.trim() || credentialsUnchanged}>
         Save
       </button>
-      {clientId ? <button type="button" className="chip" onClick={forgetCredentials}>Forget</button> : null}
+      {clientId || jamendoAuth?.source === "browser" ? <button type="button" className="chip" onClick={forgetCredentials}>Forget</button> : null}
     </form>
+  );
+
+  const jamendoAccount = (
+    <>
+      {oauthNotice ? <p className="muted" role="status">{oauthNotice}</p> : null}
+      {!jamendoAuth ? (
+        <p className="muted">Checking connection…</p>
+      ) : jamendoAuth.error ? (
+        <div className="credentialsRow">
+          <span className="muted">{jamendoAuth.error}</span>
+          <button type="button" className="chip" onClick={checkJamendoAuth}>Retry</button>
+        </div>
+      ) : jamendoAuth.connected ? (
+        <div className="credentialsRow">
+          <span>Connected{jamendoAuth.user?.name ? ` as ${jamendoAuth.user.name}` : ""}</span>
+          <button type="button" className="chip" onClick={disconnectJamendo}>Disconnect</button>
+        </div>
+      ) : (
+        <>
+          <div className="credentialsRow">
+            <button
+              type="button"
+              disabled={!jamendoAuth.configured || savingCredentials || !credentialsUnchanged}
+              onClick={() => window.location.assign("/api/jamendo/oauth/login")}
+            >
+              Start login
+            </button>
+          </div>
+          {!credentialsUnchanged ? (
+            <p className="muted">Save your changes before starting login.</p>
+          ) : !jamendoAuth.configured ? (
+            <p className="muted">Save your client ID and secret to enable login.</p>
+          ) : null}
+          <p className="muted">
+            Redirect URL to register at Jamendo: <code className="requestUrl">{jamendoAuth.redirectUri}</code>
+          </p>
+        </>
+      )}
+    </>
   );
 
   const cardTransform = exit
@@ -605,29 +698,10 @@ export default function DiscoverPage() {
       {settingsOpen ? (
         <section className="panel">
           <h2>Settings</h2>
-          <label className="fieldLabel">Jamendo client ID (saved in this browser)</label>
+          <label className="fieldLabel">Jamendo client ID and secret (saved for this browser)</label>
           {credentialsForm}
           <span className="fieldLabel">Jamendo account</span>
-          {oauthNotice ? <p className="muted" role="status">{oauthNotice}</p> : null}
-          {!jamendoAuth ? (
-            <p className="muted">Checking connection…</p>
-          ) : jamendoAuth.error ? (
-            <div className="credentialsRow">
-              <span className="muted">{jamendoAuth.error}</span>
-              <button type="button" className="chip" onClick={checkJamendoAuth}>Retry</button>
-            </div>
-          ) : !jamendoAuth.configured ? (
-            <p className="muted">
-              To enable login, set JAMENDO_CLIENT_ID and JAMENDO_CLIENT_SECRET on the server.
-            </p>
-          ) : jamendoAuth.connected ? (
-            <div className="credentialsRow">
-              <span>Connected{jamendoAuth.user?.name ? ` as ${jamendoAuth.user.name}` : ""}</span>
-              <button type="button" className="chip" onClick={disconnectJamendo}>Disconnect</button>
-            </div>
-          ) : (
-            <a href="/api/jamendo/oauth/login">Connect Jamendo account</a>
-          )}
+          {jamendoAccount}
           <label className="checkRow">
             <input
               type="checkbox"
@@ -730,9 +804,10 @@ export default function DiscoverPage() {
         </section>
       ) : !clientId ? (
         <section className="panel">
-          <h2>Add your Jamendo client ID</h2>
-          <p className="muted">Free at devportal.jamendo.com → My Applications → create an app. Saved in this browser only.</p>
+          <h2>Add your Jamendo client ID and secret</h2>
+          <p className="muted">Free at devportal.jamendo.com → My Applications → create an app. The ID is enough to search; the secret is only needed for login.</p>
           {credentialsForm}
+          {settingsOpen ? null : jamendoAccount}
         </section>
       ) : !prefs.sourceConfirmed ? (
         <section className="panel">

@@ -40,7 +40,8 @@ Set:
 
 ## Jamendo Login (OAuth2, optional)
 
-Set these on the server (`.env.local` locally, project settings on Vercel). Do not
+Enter the client ID and secret in Discover → Settings (kept in HttpOnly cookies for that
+browser), or set these on the server to share them (`.env.local` locally, project settings on Vercel). Do not
 prefix them with `NEXT_PUBLIC_`, which would expose the secret to browsers.
 
 - `JAMENDO_CLIENT_ID`
@@ -50,7 +51,7 @@ prefix them with `NEXT_PUBLIC_`, which would expose the secret to browsers.
 
 Register the callback URL in the Jamendo developer portal, for example
 `http://localhost:3000/api/jamendo/oauth/callback`.
-Then use Discover → Settings → Connect Jamendo account.
+Then use Discover → Settings → Start login.
 
 ## Vercel Deploy
 

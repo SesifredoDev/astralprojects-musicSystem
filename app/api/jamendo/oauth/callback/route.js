@@ -13,7 +13,7 @@ export const dynamic = "force-dynamic";
 export async function GET(request) {
   const config = getOAuthConfig(request);
   if (!config) {
-    return NextResponse.json({ error: "Jamendo OAuth is not configured." }, { status: 503 });
+    return NextResponse.redirect(new URL("/discover?jamendo=not_configured", request.nextUrl.origin), 302);
   }
 
   function finish(result, tokens) {
