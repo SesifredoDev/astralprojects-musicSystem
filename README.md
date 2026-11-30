@@ -38,6 +38,20 @@ Set:
 
 - `NEXT_PUBLIC_BACKEND_API_BASE` (example: `https://your-api.example.com/api`)
 
+## Jamendo Login (OAuth2, optional)
+
+Set these on the server (`.env.local` locally, project settings on Vercel). Do not
+prefix them with `NEXT_PUBLIC_`, which would expose the secret to browsers.
+
+- `JAMENDO_CLIENT_ID`
+- `JAMENDO_CLIENT_SECRET`
+- `JAMENDO_REDIRECT_URI` (optional; defaults to `<current origin>/api/jamendo/oauth/callback`.
+  Set it when behind a proxy; it must be on the host you open the app from.)
+
+Register the callback URL in the Jamendo developer portal, for example
+`http://localhost:3000/api/jamendo/oauth/callback`.
+Then use Discover → Settings → Connect Jamendo account.
+
 ## Vercel Deploy
 
 1. Import this repo into Vercel.
