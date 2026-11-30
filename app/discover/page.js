@@ -15,13 +15,15 @@ import {
   buildAttribution,
   extractJamendoIds,
   getStoredClientId,
+  isTrackSearchDown,
   jamendoTrackUrl,
   parseLicense,
   persistClientId,
   rejectionReason,
   removeStoredClientSecret,
   safeFileName,
-  searchTracks
+  searchTracks,
+  searchTracksByAlbumTag
 } from "@/lib/jamendo";
 import { CHANNELS, shuffled } from "@/lib/dnd-presets";
 import {
@@ -45,6 +47,11 @@ const PAGE_SIZE = 30;
 const MIN_QUEUE = 5;
 const MAX_CHANNEL_TRIES = 6;
 const ACTIVE_SEARCH_COUNT = 5;
+// How long a check of Jamendo's track search stays valid.
+const SEARCH_CHECK_MS = 10 * 60 * 1000;
+// Fallback results are sparse: stop after this many pages in a row without a track.
+const MAX_EMPTY_FALLBACK_PAGES = 12;
+const MAX_PER_ALBUM = 5;
 const SWIPE_THRESHOLD = 100;
 const SKIPPED_KEY = "music_admin_jamendo_skipped";
 const BLOCKED_ARTISTS_KEY = "music_admin_jamendo_blocked_artists";
@@ -122,6 +129,10 @@ export default function DiscoverPage() {
   const channelsRef = useRef([]);
   const activeRef = useRef([]);
   const channelCursorRef = useRef(0);
+  // Whether Jamendo's track search is down, and when that was last checked.
+  const searchCheckRef = useRef({ clientId: "", down: false, at: 0 });
+  const emptyPagesRef = useRef(0);
+  const [searchDown, setSearchDown] = useState(false);
   const seenRef = useRef(new Set());
   const skippedRef = useRef(new Set());
   const blockedArtistIdsRef = useRef(new Set());
@@ -226,6 +237,7 @@ export default function DiscoverPage() {
     setExhausted(false);
     setStats({ fetched: 0, shown: 0, hidden: {} });
     setLastSkipped(null);
+    emptyPagesRef.current = 0;
     setError("");
     setFeedId(id => id + 1);
   }, [canRun, clientId, prefs.aiSafeDateOnly, prefs.instrumentalOnly, prefs.hideOffTheme]);
@@ -258,6 +270,7 @@ export default function DiscoverPage() {
     // Tracks that were queued but never shown can come back in a later search.
     queue.forEach(item => seenRef.current.delete(String(item.track.id)));
     channelCursorRef.current = 0;
+    emptyPagesRef.current = 0;
     setQueue([]);
     setLoading(false);
     setExhausted(false);
@@ -268,9 +281,33 @@ export default function DiscoverPage() {
 
   const fetchMore = useCallback(async () => {
     const myFeed = feedId;
+    const checkExpired = () =>
+      searchCheckRef.current.clientId !== clientId || Date.now() - searchCheckRef.current.at > SEARCH_CHECK_MS;
+    // Re-tests track search. Returns true when that switched modes; paging restarts
+    // then, because offsets count tracks in one mode and albums in the other.
+    const recheckSearch = async () => {
+      const down = await isTrackSearchDown(clientId);
+      if (myFeed !== feedIdRef.current) return false;
+      const changed = down !== searchCheckRef.current.down;
+      searchCheckRef.current = { clientId, down, at: Date.now() };
+      setSearchDown(down);
+      if (changed) {
+        channelsRef.current.forEach(channel => {
+          channel.offset = 0;
+          channel.done = false;
+        });
+        if (!activeRef.current.length) setActive(pickQueries(ACTIVE_SEARCH_COUNT, []));
+        emptyPagesRef.current = 0;
+      }
+      return changed;
+    };
     setLoading(true);
     try {
       for (let attempt = 0; attempt < MAX_CHANNEL_TRIES; attempt += 1) {
+        if (searchCheckRef.current.down && checkExpired()) {
+          await recheckSearch();
+          if (myFeed !== feedIdRef.current) return;
+        }
         const open = channelsRef.current.filter(
           channel => !channel.done && activeRef.current.includes(channel.q)
         );
@@ -281,17 +318,26 @@ export default function DiscoverPage() {
         const channel = open[channelCursorRef.current % open.length];
         channelCursorRef.current += 1;
 
-        const { results, displayUrl } = await searchTracks({
-          clientId,
-          fuzzytags: channel.q,
-          offset: channel.offset,
-          limit: PAGE_SIZE,
-          aiSafeDateOnly: prefs.aiSafeDateOnly,
-          instrumentalOnly: prefs.instrumentalOnly
-        });
+        const fallback = searchCheckRef.current.down;
+        const { results, consumed, displayUrl } = fallback
+          ? await searchTracksByAlbumTag({ clientId, tag: channel.q, offset: channel.offset, limit: PAGE_SIZE })
+          : await searchTracks({
+              clientId,
+              fuzzytags: channel.q,
+              offset: channel.offset,
+              limit: PAGE_SIZE,
+              aiSafeDateOnly: prefs.aiSafeDateOnly,
+              instrumentalOnly: prefs.instrumentalOnly
+            });
         if (myFeed !== feedIdRef.current) return;
-        channel.offset += results.length;
-        if (results.length < PAGE_SIZE) {
+        // An empty first page is normal for a rare keyword, but may also be an outage.
+        if (!fallback && !consumed && channel.offset === 0 && checkExpired()) {
+          const switched = await recheckSearch();
+          if (myFeed !== feedIdRef.current) return;
+          if (switched) continue;
+        }
+        channel.offset += consumed;
+        if (consumed < PAGE_SIZE) {
           channel.done = true;
           // Keep the feed going: replace a used-up keyword with an unused one.
           const [replacement] = pickQueries(1, activeRef.current);
@@ -305,7 +351,9 @@ export default function DiscoverPage() {
 
         const hidden = {};
         const fresh = [];
-        results.forEach(track => {
+        const perAlbum = {};
+        // Shuffled so the per-album limit doesn't always pick an album's first tracks.
+        (fallback ? shuffled(results) : results).forEach(track => {
           const id = String(track.id);
           const reason =
             seenRef.current.has(id) || skippedRef.current.has(id)
@@ -321,6 +369,14 @@ export default function DiscoverPage() {
           if (prefs.hideOffTheme && tagging.offTheme) {
             hidden.offTheme = (hidden.offTheme || 0) + 1;
             return;
+          }
+          if (fallback) {
+            const taken = perAlbum[track.album_id] || 0;
+            if (taken >= MAX_PER_ALBUM) {
+              hidden.albumCap = (hidden.albumCap || 0) + 1;
+              return;
+            }
+            perAlbum[track.album_id] = taken + 1;
           }
           seenRef.current.add(id);
           fresh.push({
@@ -343,6 +399,7 @@ export default function DiscoverPage() {
           return { fetched: current.fetched + results.length, shown: current.shown + fresh.length, hidden: merged };
         });
         if (fresh.length) {
+          emptyPagesRef.current = 0;
           setQueue(current => {
             if (!prefs.prioritiseNeedyMoods) return [...current, ...shuffled(fresh)];
             // The card on screen stays put; everything behind it is ordered by need.
@@ -351,6 +408,13 @@ export default function DiscoverPage() {
             return onScreen ? [onScreen, ...upcoming] : upcoming;
           });
           return;
+        }
+        if (fallback) {
+          emptyPagesRef.current += 1;
+          if (emptyPagesRef.current >= MAX_EMPTY_FALLBACK_PAGES) {
+            setExhausted(true);
+            return;
+          }
         }
       }
     } catch (err) {
@@ -402,7 +466,8 @@ export default function DiscoverPage() {
     const { track } = item;
     const id = String(track.id);
     // Learn from how the admin corrected the suggested tags (once per track).
-    if (!learnedTrackIdsRef.current.has(id)) {
+    // Album-level tags are too imprecise to learn from.
+    if (!track.fromAlbumTags && !learnedTrackIdsRef.current.has(id)) {
       learnedTrackIdsRef.current.add(id);
       learnedRef.current = learnFromEdit(
         learnedRef.current,
@@ -694,6 +759,12 @@ export default function DiscoverPage() {
       </header>
 
       {error ? <p className="error">{error}</p> : null}
+      {searchDown && canRun ? (
+        <p className="muted" role="status">
+          Jamendo&apos;s track search is down, so tracks are found through album tags instead. Suggested
+          tags are rougher{prefs.instrumentalOnly ? ", and instrumental-only can't be applied" : ""}.
+        </p>
+      ) : null}
 
       {settingsOpen ? (
         <section className="panel">
@@ -961,6 +1032,9 @@ export default function DiscoverPage() {
                       </div>
                     </div>
                   ) : null}
+                  {current.track.fromAlbumTags ? (
+                    <p className="sourceLine">Album-level tags · may contain vocals</p>
+                  ) : null}
                   <p className="sourceLine">
                     Jamendo ·{" "}
                     <a href={parseLicense(current.track.license_ccurl).url} target="_blank" rel="noreferrer">
@@ -976,8 +1050,8 @@ export default function DiscoverPage() {
                   <p>Finding music…</p>
                 ) : (
                   <p>
-                    No more tracks for these keywords. Tap 🔀 Reshuffle, or loosen the date or
-                    instrumental filter in Settings.
+                    No more tracks for these keywords. Tap 🔀 Reshuffle, or loosen the{" "}
+                    {searchDown ? "date" : "date or instrumental"} filter in Settings.
                   </p>
                 )}
               </div>
